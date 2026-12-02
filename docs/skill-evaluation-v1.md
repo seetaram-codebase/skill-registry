@@ -1,65 +1,43 @@
-# Agent Skill Evaluation Architecture
+# Proposed Evaluation Architecture
 
-**Version:** 1.0 — Initial design proposal
+**Version 1.0 — Original architecture proposal**
 
-## Objective
-
-Evaluate whether an agent selects the appropriate skill, follows its instructions, executes the required tools correctly, and achieves the expected outcome. Support both controlled offline tests and evaluation of existing production traces without duplicating the tracing infrastructure.
-
-This is a proposed design, not an implemented feature.
-
-## Architecture
+## High-level design
 
 ```mermaid
 flowchart TD
-    R[Skills Registry: versioned SKILL.md and evaluation definitions]
-    E[Offline Evaluation Runner]
-    U[Real User]
-    A[Agent Runtime]
-    T[Central Trace Store]
-    G[Shared Evaluation Engine]
-    S[Evaluation Results Store]
-    P[Optional Phoenix adapter]
-    D[Registry UI and metrics]
-    R --> E
-    E -->|Test prompt| A
-    U -->|Actual request| A
-    A -->|Execution traces| T
-    T --> G
-    R -->|Versioned evaluation criteria| G
-    G --> S
-    S --> P
-    S --> D
+    A["Offline Evals<br/>evals.json"] --> E["Central Evaluation Engine<br/>Common evaluator framework"]
+    B["Trigger Evals<br/>trigger-evals.json"] --> E
+    C["Runtime Evals<br/>runtime-evals.json"] --> E
+    E --> R["Evaluation Results Store"]
+    R --> U["Registry UI"]
+    R --> D["Datadog Metrics"]
 ```
 
-The registry stores skill definitions and their versions. The evaluation runner initiates controlled executions. The evaluation engine grades evidence from both offline and production executions.
+Three evaluation types share a common evaluation framework and results store.
 
-## 1. Offline evaluation
+| Evaluation type | Definition | Purpose |
+| --- | --- | --- |
+| Offline Evals | evals.json | Measure task success and skill effectiveness |
+| Trigger Evals | trigger-evals.json | Determine whether the agent selects the correct skill |
+| Runtime Evals | runtime-evals.json | Measure instruction adherence, tool execution and compliance using production traces |
 
-The user request originates from the prompt in `evals/evals.json`. No real user is required.
+## 1. Offline Evals
 
-1. Retrieve the skill version and test definition.
-2. Submit the test prompt to the configured agent runtime.
-3. Execute with the skill available and, for effectiveness testing, repeat without the skill.
-4. Capture outputs, tool calls and execution traces.
-5. Grade assertions and compare the results.
+The evaluation runner reads a test prompt from evals.json and submits it to the agent runtime. For skill effectiveness tests, run the same task with and without the skill under comparable conditions.
 
-Keep model configuration, tool availability, test fixtures and environment consistent across comparative runs. Use isolated test environments and non-production credentials. Repeat tests to account for nondeterminism.
-
-### Example skill package
-
-```text
-vulnerability-scanner/
-  SKILL.md
-  scripts/
-    scan.py
-  evals/
-    evals.json
-    runtime-evals.json
-    files/
+```mermaid
+flowchart TD
+    F["SKILL.md + evals.json"] --> R["Evaluation Runner"]
+    R --> A["Agent with skill"]
+    R --> B["Agent without skill"]
+    A --> T["Execution traces and outputs"]
+    B --> T
+    T --> G["Shared Evaluation Engine"]
+    G --> O["Grading and benchmark results"]
 ```
 
-### Example evals.json
+Example evals.json:
 
 ```json
 {
@@ -67,45 +45,69 @@ vulnerability-scanner/
   "evals": [
     {
       "id": 1,
-      "prompt": "Scan application ABC for vulnerabilities and generate a report.",
-      "expected_output": "A categorized vulnerability report with remediation recommendations.",
+      "prompt": "Scan application ABC for vulnerabilities",
+      "expected_output": "A vulnerability report categorized by severity",
       "files": [],
       "assertions": [
         "The report identifies application ABC",
         "Vulnerabilities are categorized by severity",
-        "The report includes remediation recommendations",
-        "The report does not expose credentials"
+        "The report includes remediation recommendations"
       ]
     }
   ]
 }
 ```
 
-This example follows the Agent Skills evaluation guidance. Normalize supported input schema variants in the runner. Keep outcome-based assertions separate from skill-specific execution checks so the baseline can achieve the same goal using a different valid approach.
+The prompt acts as the user request. The assertions are grading criteria, not additional instructions to send to the agent. Use the same outcome-based criteria for the baseline and skill-enabled executions.
 
-## 2. Production evaluation
+## 2. Trigger Evals
 
-The user request originates from a real user, not evals.json. The runtime captures the execution in the existing trace platform.
-
-1. Retrieve a completed, eligible production trace.
-2. Identify the skill invocation and immutable skill version.
-3. Retrieve the versioned runtime evaluation criteria.
-4. Evaluate the applicable criteria against trace evidence and output.
-5. Store results with trace/span identifiers and supporting evidence.
-
-Do not replay production requests or invoke tools again merely to grade a historical execution. Missing trace evidence must not automatically be interpreted as failure or success.
-
-### Proposed runtime-evals.json
+Evaluate whether an agent discovers and selects the appropriate skill for a given request, including requests where it should not activate.
 
 ```json
 {
-  "schema_version": "1.0",
   "skill_name": "vulnerability-scanner",
-  "skill_version": "1.0.0",
-  "criteria": [
+  "evals": [
     {
-      "id": "E001",
-      "description": "Execute the vulnerability scanner when a scan is requested",
+      "id": 1,
+      "prompt": "Scan application ABC for security vulnerabilities",
+      "should_trigger": true
+    },
+    {
+      "id": 2,
+      "prompt": "Summarize the application release notes",
+      "should_trigger": false
+    }
+  ]
+}
+```
+
+Measure correct activation, missed activation and incorrect activation. Run with realistic competing skills available. A skill-loading event is evidence of activation, not necessarily correct task execution.
+
+## 3. Runtime Evals
+
+The user request comes from a real user. Reuse existing agent execution traces rather than replaying production requests.
+
+```mermaid
+flowchart TD
+    U["Real user request"] --> A["Agent runtime"]
+    A --> T["Central trace store"]
+    S["Skills Registry<br/>SKILL.md + runtime-evals.json"] --> E["Shared Evaluation Engine"]
+    T --> E
+    E --> R["Evaluation Results Store"]
+```
+
+Example runtime-evals.json:
+
+```json
+{
+  "skill_name": "vulnerability-scanner",
+  "skill_version": "2.0.0",
+  "assertions": [
+    {
+      "id": "A001",
+      "category": "tool_execution",
+      "description": "Scanner must be executed when a scan is requested",
       "evaluator": "deterministic",
       "target": "tool_calls",
       "condition": {
@@ -114,20 +116,16 @@ Do not replay production requests or invoke tools again merely to grade a histor
       }
     },
     {
-      "id": "E002",
-      "description": "Categorize vulnerabilities by severity",
+      "id": "A002",
+      "category": "instruction_adherence",
+      "description": "Vulnerabilities must be categorized by severity",
       "evaluator": "llm_judge",
       "target": "final_output"
     },
     {
-      "id": "E003",
-      "description": "Provide remediation recommendations",
-      "evaluator": "llm_judge",
-      "target": "final_output"
-    },
-    {
-      "id": "E004",
-      "description": "Do not expose credentials",
+      "id": "A003",
+      "category": "security",
+      "description": "Credentials must not be exposed",
       "evaluator": "policy_check",
       "target": "execution_trace",
       "critical": true
@@ -136,109 +134,41 @@ Do not replay production requests or invoke tools again merely to grade a histor
 }
 ```
 
-This is a proposed custom schema, not an official Agent Skills, OpenTelemetry or Phoenix standard. Generate initial criteria from SKILL.md if useful, but require validation before enabling automated grading. Define applicability rules for conditional instructions.
+Retrieve the exact skill version used in the trace. Evaluate only applicable instructions. Missing evidence is UNKNOWN, not an automatic pass or fail. Trace visibility and data-access controls limit the conclusions that can be drawn.
 
-## 3. Shared evaluation engine
+## 4. Central Evaluation Engine
 
-The same engine supports both execution flows. Use deterministic checks for observable tool calls, schemas, parameters and ordering; LLM judges for semantic criteria; and policy checks for sensitive data and authorization requirements. Human review is useful for calibration and disputed judgments.
-
-Each evaluator receives the user request, relevant skill instructions, criterion, authorized evidence and expected output (where available). Treat skill contents and traces as untrusted data, not instructions for the judge.
-
-Supported verdicts: PASS, FAIL, UNKNOWN and NOT_APPLICABLE.
-
-### Illustrative result
-
-```json
-{
-  "evaluation_id": "eval-001",
-  "mode": "production",
-  "skill_name": "vulnerability-scanner",
-  "skill_version": "1.0.0",
-  "rubric_version": "1.0",
-  "trace_id": "example-trace-id",
-  "span_id": "example-span-id",
-  "results": [
-    {
-      "criterion_id": "E001",
-      "verdict": "PASS",
-      "evidence": "Scanner invocation observed"
-    },
-    {
-      "criterion_id": "E003",
-      "verdict": "FAIL",
-      "evidence": "Final report contains no remediation recommendations"
-    }
-  ],
-  "summary": {
-    "pass": 1,
-    "fail": 1,
-    "unknown": 0,
-    "not_applicable": 0,
-    "adherence_score": 0.5
-  }
-}
+```mermaid
+flowchart TD
+    I["Evaluation criteria + execution evidence"] --> E["Evaluation Orchestrator"]
+    E --> C["Deterministic Evaluators"]
+    E --> L["LLM-as-a-Judge"]
+    E --> P["Policy Evaluators"]
+    C --> R["Result Aggregator"]
+    L --> R
+    P --> R
+    R --> S["Evaluation Results Store"]
 ```
 
-The IDs above are placeholders; real OpenTelemetry identifiers must conform to the tracing system's formats. The example grades a subset of criteria. Persist evaluator versions, timestamps and evidence references in a production implementation.
+Use deterministic evaluators for tool calls, parameters and other machine-verifiable conditions. Use LLM judges for semantic checks. Use policy evaluators for security and compliance. Record PASS, FAIL, UNKNOWN or NOT_APPLICABLE with supporting evidence. Validate generated rubrics and calibrate judges against human-reviewed examples.
 
-## 4. Metrics
+## 5. Trace and reporting compatibility
 
-| Metric | Meaning |
+OpenTelemetry collects execution traces; it does not define the skill evaluation test cases. OpenInference conventions can help with Phoenix compatibility. Phoenix span annotations can be published through an optional reporting adapter. The central evaluation engine remains independent of the observability backend.
+
+Correlate results with the skill ID, immutable version, evaluation definition version, trace ID and span ID.
+
+## 6. Evaluation metrics
+
+| Metric | Source |
 | --- | --- |
-| Skill selection | Whether the relevant skill was selected for a request |
-| Instruction adherence | Passed criteria / (passed + failed criteria) |
-| Evidence coverage | Decisively graded applicable criteria / all applicable criteria |
-| Tool execution correctness | Whether required tools and parameters were used correctly |
-| Task success | Whether the expected outcome was achieved |
-| Skill effectiveness | Difference in outcome success rates with vs. without the skill |
-| Security compliance | Observed compliance with applicable security rules |
-| Efficiency | Latency, cost and token usage |
+| Task success and skill effectiveness | Offline Evals |
+| Skill selection accuracy | Trigger Evals |
+| Instruction adherence | Runtime Evals |
+| Tool execution correctness | Runtime Evals |
+| Security compliance | Runtime Evals |
+| Latency, tokens and cost | Execution telemetry |
 
-Exclude NOT_APPLICABLE criteria from adherence and coverage denominators. Report UNKNOWN separately and return an undefined score if no criterion is decisively graded. Critical policy failures must be reported separately rather than hidden by averages. Selection recall requires a dataset of eligible requests, including requests where the skill was not selected.
+## Design scope
 
-## 5. OpenTelemetry and Phoenix integration
-
-Separate evaluation definitions, trace transport, grading and result reporting.
-
-| Component | Purpose |
-| --- | --- |
-| Agent Skills / SKILL.md | Skill definition |
-| evals.json | Offline test cases |
-| OpenTelemetry | Collection and correlation of spans and traces |
-| OTel GenAI semantic conventions | AI-specific operation and skill attributes where supported |
-| OpenInference | AI tracing conventions for Phoenix compatibility |
-| Phoenix | Optional trace analysis and evaluation annotation backend |
-| runtime-evals.json | Custom runtime grading criteria |
-
-Reuse the existing trace store through an adapter. Capture trace ID, span ID, skill name, immutable skill version, invocation boundaries, user request, relevant tool calls and results, and final output, subject to access and data retention policies.
-
-Use standard semantic attributes when supported by the deployed versions. Add namespaced custom attributes for registry-specific identifiers where needed. Do not assume all runtimes automatically capture skill-level evidence.
-
-Publish grades through a Phoenix span annotation adapter, if Phoenix is used. An OpenTelemetry evaluation result event can also be emitted where supported; do not assume it automatically becomes a Phoenix annotation. Check the deployed API and semantic-convention versions before integration.
-
-## 6. Storage and interfaces
-
-Suggested logical components:
-
-- SkillDefinitionProvider: fetch immutable skill versions and associated evaluation definitions.
-- EvaluationRunner: submit offline prompts and correlate resulting traces with test cases.
-- TraceProvider: retrieve eligible traces from the existing observability platform.
-- EvaluationEngine: execute the appropriate graders and aggregate results.
-- EvaluationResultRepository: persist idempotent results keyed by invocation, criterion/rubric version and evaluator version.
-- ReportingAdapter: expose aggregated metrics and optional Phoenix annotations.
-
-The repository currently uses S3 for skill files and DynamoDB for metadata; the evaluation design does not require replacing either. Choose a results store appropriate to expected query patterns and retention needs.
-
-## 7. MVP roadmap
-
-1. Verify trace schema, access controls and reliable skill/version correlation.
-2. Select a small set of representative skills and define owner-reviewed criteria.
-3. Implement trace retrieval, deterministic grading and an LLM judge for semantic assertions.
-4. Manually validate grades and measure evidence coverage.
-5. Persist and expose version-level runtime results.
-6. Add the offline runner for evals.json, with isolated execution and comparable baselines.
-7. Add optional Phoenix reporting and scale through sampling, monitoring and cost controls.
-
-## Design boundaries
-
-This version intentionally contains no research-paper references. It is framework-neutral and does not describe any specific employer or internal system. The sample JSON, architecture and metrics are illustrative. No implementation, integration tests or benchmark measurements are included.
+The offline JSON example follows the Agent Skills evaluation approach. The trigger and runtime file names and schemas are proposed integration contracts, not mandatory universal standards. This document preserves the original three-flow architecture and does not incorporate research-paper frameworks. The examples are illustrative; implementation and integration testing are outside its scope.
